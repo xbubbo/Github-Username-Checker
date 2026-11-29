@@ -1,12 +1,6 @@
 require('dotenv').config();
-
-// axios reads HTTP(S)_PROXY from the environment. Accept PROXY from .env as an alias.
-if (process.env.PROXY && !process.env.HTTPS_PROXY && !process.env.https_proxy) {
-    const proxy = process.env.PROXY.trim();
-    process.env.HTTPS_PROXY = /^[a-z]+:\/\//i.test(proxy) ? proxy : `http://${proxy}`;
-}
-
 const axios = require('axios');
+const { HttpsProxyAgent } = require('https-proxy-agent');
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -41,6 +35,13 @@ const parseIntInRange = (value, fallback, min, max) => {
     return Math.min(max, Math.max(min, n));
 };
 
+// Accepts "host:port" or a full URL (with optional user:pass@). Returns undefined when unset.
+const normalizeProxy = (value) => {
+    const proxy = String(value ?? '').trim();
+    if (!proxy) return undefined;
+    return /^[a-z]+:\/\//i.test(proxy) ? proxy : `http://${proxy}`;
+};
+
 const loadConfig = (env = process.env) => {
     let length = Number.parseInt(env.LENGTH, 10) || DEFAULT_LENGTH;
     if (length < MIN_LENGTH || length > MAX_LENGTH) {
@@ -55,13 +56,15 @@ const loadConfig = (env = process.env) => {
     }
 
     const numbers = isTrue(env.NUMBERS);
-    const rotating = Boolean(env.PROXY || env.HTTPS_PROXY || env.https_proxy);
+    const proxyUrl = normalizeProxy(env.PROXY || env.HTTPS_PROXY || env.https_proxy);
+    const rotating = Boolean(proxyUrl);
     const defaultConcurrency = rotating ? DEFAULT_CONCURRENCY_ROTATING : DEFAULT_CONCURRENCY;
 
     return {
         length,
         hyphen,
         alphabet: numbers ? LOWER + DIGITS : LOWER,
+        proxyUrl,
         rotating,
         concurrency: parseIntInRange(env.CONCURRENCY, defaultConcurrency, 1, MAX_CONCURRENCY),
     };
@@ -114,14 +117,33 @@ const createCandidateGenerator = ({ length, hyphen, alphabet }, known = []) => {
 // Returns an async function: username -> 'taken' | 'available'. Throws if it cannot get a usable answer.
 // On a single IP, a rate limit pauses every worker. With a rotating proxy, only the one request backs off,
 // because the next request will usually leave from a different IP.
-const createProber = ({ concurrency, rotating }) => {
-    const http = axios.create({
-        baseURL: 'https://github.com/',
-        timeout: REQUEST_TIMEOUT_MS,
-        maxRedirects: 0, // a redirect means the name belongs to a renamed account, so it's taken
-        validateStatus: () => true,
-        httpsAgent: new https.Agent({ keepAlive: true, maxSockets: concurrency }),
-    });
+const createAgent = ({ concurrency, proxyUrl }) =>
+    proxyUrl
+        ? new HttpsProxyAgent(proxyUrl, { keepAlive: true, maxSockets: concurrency })
+        : new https.Agent({ keepAlive: true, maxSockets: concurrency });
+
+const createProber = ({ concurrency, rotating, proxyUrl }) => {
+    let agent = createAgent({ concurrency, proxyUrl });
+    const makeClient = (httpsAgent) =>
+        axios.create({
+            baseURL: 'https://github.com/',
+            timeout: REQUEST_TIMEOUT_MS,
+            maxRedirects: 0, // a redirect means the name belongs to a renamed account, so it's taken
+            validateStatus: () => true,
+            httpsAgent,
+            proxy: proxyUrl ? false : undefined, // our agent already goes through the proxy
+        });
+    let http = makeClient(agent);
+
+    // A proxy keeps a connection on one exit IP, so connections are reused until GitHub limits that IP.
+    // On a limit, the next requests open a fresh connection, which usually means a new IP.
+    const switchConnection = (usedAgent) => {
+        if (usedAgent !== agent) return; // another worker already switched
+        const old = agent;
+        agent = createAgent({ concurrency, proxyUrl });
+        http = makeClient(agent);
+        setTimeout(() => old.destroy(), REQUEST_TIMEOUT_MS);
+    };
 
     let pausedUntil = 0;
     const pauseAll = (ms) => {
@@ -136,6 +158,7 @@ const createProber = ({ concurrency, rotating }) => {
         for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             await waitForPause();
 
+            const usedAgent = agent;
             let status;
             try {
                 // HEAD skips the page body, and github.com (not www.github.com) avoids an extra 301 hop.
@@ -152,6 +175,8 @@ const createProber = ({ concurrency, rotating }) => {
             if (status === 429 || status >= 500) {
                 const wait = RATE_LIMIT_PAUSE_MS * attempt;
                 if (rotating) {
+                    console.log(`HTTP ${status} while checking ${username}. Switching to a new proxy connection.`);
+                    switchConnection(usedAgent);
                     await sleep(Math.min(wait, 2_000));
                 } else {
                     console.log(`HTTP ${status} while checking ${username}. Pausing all requests for ${wait / 1000}s.`);
