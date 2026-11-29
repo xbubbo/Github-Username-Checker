@@ -23,6 +23,9 @@ const DEFAULT_LENGTH = 3;
 const MIN_LENGTH = 2;
 const MAX_LENGTH = 5;
 const DEFAULT_CONCURRENCY = 10;
+// A rotating proxy spreads requests over many IPs, so more parallel requests are reasonable.
+const DEFAULT_CONCURRENCY_ROTATING = 30;
+const MAX_CONCURRENCY = 100;
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_ATTEMPTS = 6;
 const RATE_LIMIT_PAUSE_MS = 4_000;
@@ -52,12 +55,15 @@ const loadConfig = (env = process.env) => {
     }
 
     const numbers = isTrue(env.NUMBERS);
+    const rotating = Boolean(env.PROXY || env.HTTPS_PROXY || env.https_proxy);
+    const defaultConcurrency = rotating ? DEFAULT_CONCURRENCY_ROTATING : DEFAULT_CONCURRENCY;
 
     return {
         length,
         hyphen,
         alphabet: numbers ? LOWER + DIGITS : LOWER,
-        concurrency: parseIntInRange(env.CONCURRENCY, DEFAULT_CONCURRENCY, 1, 50),
+        rotating,
+        concurrency: parseIntInRange(env.CONCURRENCY, defaultConcurrency, 1, MAX_CONCURRENCY),
     };
 };
 
@@ -106,8 +112,9 @@ const createCandidateGenerator = ({ length, hyphen, alphabet }, known = []) => {
 };
 
 // Returns an async function: username -> 'taken' | 'available'. Throws if it cannot get a usable answer.
-// Uses a shared pause so a rate limit hit by one worker holds back all of them.
-const createProber = (concurrency) => {
+// On a single IP, a rate limit pauses every worker. With a rotating proxy, only the one request backs off,
+// because the next request will usually leave from a different IP.
+const createProber = ({ concurrency, rotating }) => {
     const http = axios.create({
         baseURL: 'https://github.com/',
         timeout: REQUEST_TIMEOUT_MS,
@@ -144,8 +151,12 @@ const createProber = (concurrency) => {
 
             if (status === 429 || status >= 500) {
                 const wait = RATE_LIMIT_PAUSE_MS * attempt;
-                console.log(`HTTP ${status} while checking ${username}. Pausing all requests for ${wait / 1000}s.`);
-                pauseAll(wait);
+                if (rotating) {
+                    await sleep(Math.min(wait, 2_000));
+                } else {
+                    console.log(`HTTP ${status} while checking ${username}. Pausing all requests for ${wait / 1000}s.`);
+                    pauseAll(wait);
+                }
                 continue;
             }
 
@@ -180,7 +191,7 @@ const run = async () => {
     );
 
     const nextCandidate = createCandidateGenerator(config, known);
-    const probe = createProber(config.concurrency);
+    const probe = createProber(config);
     const stats = { taken: 0, available: 0, errors: 0 };
 
     const summary = () =>
