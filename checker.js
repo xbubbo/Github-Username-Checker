@@ -11,10 +11,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomInt } = require('node:crypto');
 
-const STATUS_DIR = path.join(__dirname, 'Status');
-const TakenFile = path.join(STATUS_DIR, 'Taken.txt');
-const NotTakenFile = path.join(STATUS_DIR, 'NotTaken.txt');
-const AvailableFile = path.join(STATUS_DIR, 'Available.txt');
+// This script writes Status/Checker. Names decided by main.js (Status/Main) are skipped too.
+const CHECKER_DIR = path.join(__dirname, 'Status', 'Checker');
+const MAIN_DIR = path.join(__dirname, 'Status', 'Main');
+const TakenFile = path.join(CHECKER_DIR, 'Taken.txt');
+const NotTakenFile = path.join(CHECKER_DIR, 'NotTaken.txt');
+const MainTakenFile = path.join(MAIN_DIR, 'Taken.txt');
+const MainAvailableFile = path.join(MAIN_DIR, 'Available.txt');
+const MainUnavailableFile = path.join(MAIN_DIR, 'Unavailable.txt');
 
 const LOWER = 'abcdefghijklmnopqrstuvwxyz';
 const DIGITS = '0123456789';
@@ -275,13 +279,15 @@ const record = (username, result, meter, progress) => {
 };
 
 const run = async () => {
-    fs.mkdirSync(STATUS_DIR, { recursive: true });
+    fs.mkdirSync(CHECKER_DIR, { recursive: true });
 
     const config = loadConfig();
     const known = [
         ...loadList(TakenFile),
         ...loadList(NotTakenFile),
-        ...loadList(AvailableFile),
+        ...loadList(MainTakenFile),
+        ...loadList(MainAvailableFile),
+        ...loadList(MainUnavailableFile),
     ];
     console.log(
         `Skipping ${new Set(known).size} known usernames. ` +

@@ -2,13 +2,17 @@ require('dotenv').config();
 const fs = require('node:fs');
 const path = require('node:path');
 
+// checker.js writes Status/Checker. main.js reads its lists and writes Status/Main.
+const CHECKER_DIR = path.join(__dirname, 'Status', 'Checker');
+const MAIN_DIR = path.join(__dirname, 'Status', 'Main');
+const CheckerTaken = path.join(CHECKER_DIR, 'Taken.txt');
+const CheckerNotTaken = path.join(CHECKER_DIR, 'NotTaken.txt');
+const MainTaken = path.join(MAIN_DIR, 'Taken.txt');
+const MainAvailable = path.join(MAIN_DIR, 'Available.txt');
+const MainUnavailable = path.join(MAIN_DIR, 'Unavailable.txt');
+
 const GITHUB_API_URL = 'https://github.com/account/rename_check?suggest_usernames=true';
-const NotTaken = path.join(__dirname, 'Status', 'NotTaken.txt');
-const Taken = path.join(__dirname, 'Status', 'Taken.txt');
-const Available = path.join(__dirname, 'Status', 'Available.txt');
 const delayTime = Number.parseInt(process.env.DELAY_MS, 10) || 70;
-// Rewrite NotTaken.txt this often instead of after every username (that was O(n^2) disk I/O).
-const FLUSH_EVERY = 25;
 
 const readList = (file) => {
   try {
@@ -19,12 +23,19 @@ const readList = (file) => {
   }
 };
 
-// Usernames still awaiting verification. Kept in memory and flushed to disk in batches.
-const pending = new Set(readList(NotTaken));
-
-const persistPending = () => {
-  // Always end with a newline so later appends (checker.js) don't join onto the last line.
-  fs.writeFileSync(NotTaken, [...pending].map(user => `${user}\n`).join(''));
+// Names already decided by either script are skipped. Everything else in Checker/NotTaken is checked.
+fs.mkdirSync(MAIN_DIR, { recursive: true });
+const decided = new Set([
+  ...readList(CheckerTaken),
+  ...readList(MainTaken),
+  ...readList(MainAvailable),
+  ...readList(MainUnavailable),
+]);
+const queue = [...new Set(readList(CheckerNotTaken))].filter(name => !decided.has(name));
+const OUTPUT = {
+  taken: MainTaken,
+  available: MainAvailable,
+  unavailable: MainUnavailable,
 };
 
 let credentialsIndex = 1;
@@ -60,6 +71,7 @@ const handleBlock = async () => {
   await delay(BLOCK_WAIT_SECONDS * 1000);
 };
 
+// Returns 'taken' | 'available' | 'unavailable', or null when the answer is unusable (retry next run).
 const checkUsername = async (username) => {
   const boundary = '----WebKitFormBoundaryKomxIwtBpGRoumtM';
   const body = `--${boundary}\r\nContent-Disposition: form-data; name="authenticity_token"\r\n\r\n${TOKEN}\r\n--${boundary}\r\nContent-Disposition: form-data; name="value"\r\n\r\n${username}\r\n--${boundary}--\r\n`;
@@ -94,15 +106,16 @@ const checkUsername = async (username) => {
     }
     if (text.includes('is not available')) {
       console.log(`\x1b[31mUsername "${username}" is taken.\x1b[0m`);
-      return true;
+      return 'taken';
     }
     if (text.includes('is available')) {
       console.log(`\x1b[32mUsername "${username}" is available.\x1b[0m`);
-      return false;
+      return 'available';
     }
     if (text.includes('is unavailable')) {
+      // GitHub reserves some names (e.g. "api"), so they can't be used at all.
       console.log(`\x1b[33mUsername "${username}" is unavailable.\x1b[0m`);
-      return 'true';
+      return 'unavailable';
     }
     console.log("\x1b[31mTemporarily blocked by Github.\x1b[0m");
     await handleBlock();
@@ -113,35 +126,17 @@ const checkUsername = async (username) => {
   }
 };
 
-const recordStatus = (username, status) => {
-  if (status === true) {
-    fs.appendFileSync(Taken, `${username}\n`);
-  } else if (status === false) {
-    fs.appendFileSync(Available, `${username}\n`);
-  } else {
-    return false; // unresolved: stays pending for the next run
-  }
-  pending.delete(username);
-  return true;
-};
-
 const checkUsernames = async () => {
-  let changes = 0;
-
-  process.once('SIGINT', () => {
-    persistPending();
-    process.exit(130);
-  });
-
-  for (const username of [...pending]) {
+  console.log(`${queue.length} usernames to check (${decided.size} already decided).`);
+  for (const username of queue) {
     const status = await checkUsername(username);
-    if (status !== null && recordStatus(username, status) && ++changes % FLUSH_EVERY === 0) {
-      persistPending();
+    if (status !== null) {
+      // Appended right away, so progress survives a crash or Ctrl+C.
+      fs.appendFileSync(OUTPUT[status], `${username}\n`);
     }
     await delay(delayTime);
   }
-
-  persistPending();
+  console.log('Done.');
 };
 
 checkUsernames();
