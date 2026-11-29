@@ -33,7 +33,12 @@ let TOKEN = process.env.Token;
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+const hasBackupCredentials = Boolean(process.env.COOKIE2 && process.env.Token2);
+const BLOCK_WAIT_SECONDS = Number.parseInt(process.env.BLOCK_WAIT_SECONDS, 10) || 300;
+
+// Returns false when there is no backup account to switch to.
 const switchCredentials = () => {
+  if (!hasBackupCredentials) return false;
   if (credentialsIndex === 1) {
     console.log('Switching to backup API credentials');
     COOKIE = process.env.COOKIE2;
@@ -45,6 +50,14 @@ const switchCredentials = () => {
     TOKEN = process.env.Token;
     credentialsIndex = 1;
   }
+  return true;
+};
+
+// GitHub blocked a request: switch accounts if a backup exists, otherwise wait before trying again.
+const handleBlock = async () => {
+  if (switchCredentials()) return;
+  console.log(`No backup credentials set. Waiting ${BLOCK_WAIT_SECONDS}s before continuing.`);
+  await delay(BLOCK_WAIT_SECONDS * 1000);
 };
 
 const checkUsername = async (username) => {
@@ -75,8 +88,8 @@ const checkUsername = async (username) => {
     const text = await response.text();
 
     if (text.includes('<title>Rate limit</title>')) {
-      console.log("Rate limit exceeded. Switching credentials.");
-      switchCredentials();
+      console.log("Rate limit exceeded.");
+      await handleBlock();
       return null;
     }
     if (text.includes('is not available')) {
@@ -92,7 +105,7 @@ const checkUsername = async (username) => {
       return 'true';
     }
     console.log("\x1b[31mTemporarily blocked by Github.\x1b[0m");
-    switchCredentials();
+    await handleBlock();
     return null;
   } catch (error) {
     console.error(`Error checking username "${username}":`, error);
