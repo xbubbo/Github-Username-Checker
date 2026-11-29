@@ -1,121 +1,209 @@
 require('dotenv').config();
 const axios = require('axios');
+const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomInt } = require('node:crypto');
 
-const Taken = path.join(__dirname, 'Status', 'Taken.txt');
-const NotTaken = path.join(__dirname, 'Status', 'NotTaken.txt');
+const STATUS_DIR = path.join(__dirname, 'Status');
+const TakenFile = path.join(STATUS_DIR, 'Taken.txt');
+const NotTakenFile = path.join(STATUS_DIR, 'NotTaken.txt');
+const AvailableFile = path.join(STATUS_DIR, 'Available.txt');
 
-const Hyphen = process.env.HYPHEN === 'true';
-const Numbers = process.env.NUMBERS === 'true';
+const LOWER = 'abcdefghijklmnopqrstuvwxyz';
+const DIGITS = '0123456789';
+const DEFAULT_LENGTH = 3;
+const MIN_LENGTH = 2;
+const MAX_LENGTH = 5;
+const DEFAULT_CONCURRENCY = 10;
+const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_ATTEMPTS = 6;
+const RATE_LIMIT_PAUSE_MS = 4_000;
+// After this many consecutive already-checked candidates, the space is considered exhausted.
+const MAX_CONSECUTIVE_DUPLICATES = 100_000;
 
-const base = 'abcdefghijklmnopqrstuvwxyz';
-const numbers = '0123456789';
-const characters = Numbers ? `${base}${numbers}` : base;
+const isTrue = (value) => String(value ?? '').trim().toLowerCase() === 'true';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-let length = Number.parseInt(process.env.LENGTH, 10) || 3; 
+const parseIntInRange = (value, fallback, min, max) => {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+};
 
-const loadTakenUsernames = () => {
-    const takenUsernames = new Set();
+const loadConfig = (env = process.env) => {
+    let length = Number.parseInt(env.LENGTH, 10) || DEFAULT_LENGTH;
+    if (length < MIN_LENGTH || length > MAX_LENGTH) {
+        console.error(`Unsupported username length: ${length}. Using default length ${DEFAULT_LENGTH}.`);
+        length = DEFAULT_LENGTH;
+    }
+
+    let hyphen = isTrue(env.HYPHEN);
+    if (hyphen && length < 3) {
+        console.error(`HYPHEN needs LENGTH 3 or more (got ${length}). Ignoring HYPHEN.`);
+        hyphen = false;
+    }
+
+    const numbers = isTrue(env.NUMBERS);
+
+    return {
+        length,
+        hyphen,
+        alphabet: numbers ? LOWER + DIGITS : LOWER,
+        concurrency: parseIntInRange(env.CONCURRENCY, DEFAULT_CONCURRENCY, 1, 50),
+    };
+};
+
+// Lowercase names from a status file, one per line. Missing file = empty list.
+const loadList = (file) => {
     try {
-        const data = fs.readFileSync(Taken, 'utf8');
-        for (const user of data.split('\n').filter(Boolean)) {
-            takenUsernames.add(user.trim());
-        }
-        console.log(`Loaded ${takenUsernames.size} taken usernames.`);
+        return fs
+            .readFileSync(file, 'utf8')
+            .split(/\r?\n/)
+            .map((line) => line.trim().toLowerCase())
+            .filter(Boolean);
     } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
-    }
-    return takenUsernames;
-};
-
-const isUsernameTaken = (username, takenUsernames) => {
-  return takenUsernames.has(username);
-};
-
-const generateUsername = () => {
-    if (length < 2 || length > 5) {
-        console.error(`Unsupported username length: ${length}. Using default length 3.`);
-        length = 3; 
-    }
-
-    while (true) {
-        let username;
-        let baseLength = length - (Hyphen ? 1 : 0);
-
-        if (baseLength < 1) {
-            baseLength = 1;
-        }
-
-        username = [...Array(baseLength)].map(() => characters.charAt(randomInt(0, characters.length))).join('');
-
-        if (Hyphen) {
-            const hyphenPosition = randomInt(1, username.length);
-            username = `${username.slice(0, hyphenPosition)}-${username.slice(hyphenPosition)}`;
-        }
-
-        if (username[0] !== '-' && username[username.length - 1] !== '-' && !username.includes('--')) {
-            return username;
-        }
-    }
-}; 
-
-const checkUsernameAvailability = async (username) => {
-    while (true) {
-        try {
-            const response = await axios.get(`https://www.github.com/${username}/`);
-            if (response.status === 200 || response.status === 410) {
-                return 'taken';
-            }
-            if (response.status === 404) {
-                return 'available';
-            }
-        } catch (err) {
-            if (err.response) {
-                if (err.response.status === 429) {
-                    console.log(`Rate limit exceeded for ${username}. Waiting 4 seconds before retrying...`);
-                    await new Promise(resolve => setTimeout(resolve, 4000));
-                } else if (err.response.status === 410) {
-                    return 'taken';
-                } else if (err.response.status === 404) {
-                    return 'available';
-                }
-                console.error(`Error checking username ${username}: ${err.response.status}`);
-                throw err;
-            }
-            console.error(`Error checking username ${username}: ${err.message}`);
-            throw err;
-        }
+        if (err.code === 'ENOENT') return [];
+        throw err;
     }
 };
 
-const checkUsernames = async () => {
-    const takenUsernames = loadTakenUsernames();
+// Returns a function that yields a random, never-before-seen username, or null when the space looks exhausted.
+const createCandidateGenerator = ({ length, hyphen, alphabet }, known = []) => {
+    const checked = new Set(known);
 
-    while (true) {
-        const username = generateUsername();
-
-        if (isUsernameTaken(username, takenUsernames)) {
-            continue;
+    const build = () => {
+        const baseLength = hyphen ? length - 1 : length;
+        let name = '';
+        for (let i = 0; i < baseLength; i++) {
+            name += alphabet[randomInt(alphabet.length)];
         }
+        if (hyphen) {
+            // Hyphen goes strictly inside the name, so it never starts/ends with '-' or doubles up.
+            const pos = randomInt(1, baseLength);
+            name = `${name.slice(0, pos)}-${name.slice(pos)}`;
+        }
+        return name;
+    };
 
-        try {
-            const result = await checkUsernameAvailability(username);
-
-            if (result === 'taken') {
-                console.log(`\x1b[31mUSERNAME TAKEN: ${username}\x1b[0m`);
-                fs.appendFileSync(Taken, `${username}\n`);
-                takenUsernames.add(username); 
-            } else if (result === 'available') {
-                console.log(`\x1b[32mUSERNAME AVAILABLE: ${username}\x1b[0m`); 
-                fs.appendFileSync(NotTaken, `${username}\n`);
+    return () => {
+        for (let misses = 0; misses < MAX_CONSECUTIVE_DUPLICATES; misses++) {
+            const name = build();
+            if (!checked.has(name)) {
+                checked.add(name);
+                return name;
             }
-        } catch (err) {
-            console.error(`Error processing username ${username}: ${err.message}`);
-            await new Promise(resolve => setTimeout(resolve, 5000));
         }
+        return null;
+    };
+};
+
+// Returns an async function: username -> 'taken' | 'available'. Throws if it cannot get a usable answer.
+// Uses a shared pause so a rate limit hit by one worker holds back all of them.
+const createProber = (concurrency) => {
+    const http = axios.create({
+        baseURL: 'https://github.com/',
+        timeout: REQUEST_TIMEOUT_MS,
+        maxRedirects: 0, // a redirect means the name belongs to a renamed account, so it's taken
+        validateStatus: () => true,
+        httpsAgent: new https.Agent({ keepAlive: true, maxSockets: concurrency }),
+    });
+
+    let pausedUntil = 0;
+    const pauseAll = (ms) => {
+        pausedUntil = Math.max(pausedUntil, Date.now() + ms);
+    };
+    const waitForPause = async () => {
+        const wait = pausedUntil - Date.now();
+        if (wait > 0) await sleep(wait);
+    };
+
+    return async (username) => {
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            await waitForPause();
+
+            let status;
+            try {
+                // HEAD skips the page body, and github.com (not www.github.com) avoids an extra 301 hop.
+                ({ status } = await http.head(`/${username}`));
+            } catch (err) {
+                if (attempt === MAX_ATTEMPTS) throw err;
+                await sleep(1000 * attempt);
+                continue;
+            }
+
+            if (status === 404) return 'available';
+            if (status === 200 || status === 410 || (status >= 300 && status < 400)) return 'taken';
+
+            if (status === 429 || status >= 500) {
+                const wait = RATE_LIMIT_PAUSE_MS * attempt;
+                console.log(`HTTP ${status} while checking ${username}. Pausing all requests for ${wait / 1000}s.`);
+                pauseAll(wait);
+                continue;
+            }
+
+            throw new Error(`unexpected HTTP ${status}`);
+        }
+        throw new Error('gave up after repeated rate limiting');
+    };
+};
+
+const record = (username, result) => {
+    if (result === 'taken') {
+        console.log(`\x1b[31mUSERNAME TAKEN: ${username}\x1b[0m`);
+        fs.appendFileSync(TakenFile, `${username}\n`);
+    } else {
+        console.log(`\x1b[32mUSERNAME AVAILABLE: ${username}\x1b[0m`);
+        fs.appendFileSync(NotTakenFile, `${username}\n`);
     }
 };
 
-checkUsernames();
+const run = async () => {
+    fs.mkdirSync(STATUS_DIR, { recursive: true });
+
+    const config = loadConfig();
+    const known = [
+        ...loadList(TakenFile),
+        ...loadList(NotTakenFile),
+        ...loadList(AvailableFile),
+    ];
+    console.log(
+        `Skipping ${new Set(known).size} known usernames. ` +
+        `length=${config.length} hyphen=${config.hyphen} concurrency=${config.concurrency}`
+    );
+
+    const nextCandidate = createCandidateGenerator(config, known);
+    const probe = createProber(config.concurrency);
+    const stats = { taken: 0, available: 0, errors: 0 };
+
+    const summary = () =>
+        console.log(`Done. taken=${stats.taken} available=${stats.available} errors=${stats.errors}`);
+
+    const worker = async () => {
+        for (let username = nextCandidate(); username !== null; username = nextCandidate()) {
+            try {
+                const result = await probe(username);
+                stats[result]++;
+                record(username, result);
+            } catch (err) {
+                stats.errors++;
+                console.error(`Error checking username ${username}: ${err.message}`);
+            }
+        }
+    };
+
+    process.once('SIGINT', () => {
+        summary();
+        process.exit(0);
+    });
+
+    await Promise.all(Array.from({ length: config.concurrency }, worker));
+    console.log('No untried usernames left for this configuration.');
+    summary();
+};
+
+if (require.main === module) {
+    run();
+}
+
+module.exports = { loadConfig, createCandidateGenerator, createProber, run };
