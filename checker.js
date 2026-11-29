@@ -1,4 +1,11 @@
 require('dotenv').config();
+
+// axios reads HTTP(S)_PROXY from the environment. Accept PROXY from .env as an alias.
+if (process.env.PROXY && !process.env.HTTPS_PROXY && !process.env.https_proxy) {
+    const proxy = process.env.PROXY.trim();
+    process.env.HTTPS_PROXY = /^[a-z]+:\/\//i.test(proxy) ? proxy : `http://${proxy}`;
+}
+
 const axios = require('axios');
 const https = require('node:https');
 const fs = require('node:fs');
