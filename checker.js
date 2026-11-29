@@ -1,4 +1,9 @@
 require('dotenv').config();
+
+// Each proxied request can get more than 10 socket listeners (axios plus the proxy agent).
+// They're short-lived, so this is not a leak; raise the warning threshold to match.
+require('node:events').EventEmitter.defaultMaxListeners = 20;
+
 const axios = require('axios');
 const { HttpsProxyAgent } = require('https-proxy-agent');
 const https = require('node:https');
@@ -16,12 +21,14 @@ const DIGITS = '0123456789';
 const DEFAULT_LENGTH = 3;
 const MIN_LENGTH = 2;
 const MAX_LENGTH = 5;
+const STATUS_WIDTH = 'available'.length; // pads 'taken' so both statuses line up
 const DEFAULT_CONCURRENCY = 10;
 // A rotating proxy spreads requests over many IPs, so more parallel requests are reasonable.
 const DEFAULT_CONCURRENCY_ROTATING = 30;
 const MAX_CONCURRENCY = 100;
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_ATTEMPTS = 6;
+const MAX_REQUEUES = 3; // how many times a failed name goes back in line before it's given up
 const RATE_LIMIT_PAUSE_MS = 4_000;
 // After this many consecutive already-checked candidates, the space is considered exhausted.
 const MAX_CONSECUTIVE_DUPLICATES = 100_000;
@@ -227,7 +234,7 @@ const createProber = ({ concurrency, rotating, proxyUrl }, meter) => {
                 if (rotating) {
                     console.log(`HTTP ${status} while checking ${username}. Switching to a new proxy connection.`);
                     switchConnection(usedAgent);
-                    await sleep(Math.min(wait, 2_000));
+                    await sleep(200 + Math.random() * 500); // a fresh connection is usually a fresh IP, so don't wait long
                 } else {
                     console.log(`HTTP ${status} while checking ${username}. Pausing all requests for ${wait / 1000}s.`);
                     pauseAll(wait);
@@ -241,13 +248,28 @@ const createProber = ({ concurrency, rotating, proxyUrl }, meter) => {
     };
 };
 
-const record = (username, result, meter) => {
+// Number of distinct usernames the config can produce.
+const spaceSize = ({ length, hyphen, alphabet }) =>
+    hyphen ? (length - 2) * alphabet.length ** (length - 1) : alphabet.length ** length;
+
+// Whether a known name could have come from this config's space.
+const inSpace = (name, { length, hyphen, alphabet }) => {
+    if (name.length !== length) return false;
+    const parts = hyphen ? name.split('-') : [name];
+    if (hyphen && parts.length !== 2) return false;
+    return parts.every((part) => part.length > 0 && [...part].every((ch) => alphabet.includes(ch)));
+};
+
+const formatCount = (n) => n.toLocaleString('en-US');
+
+const record = (username, result, meter, progress) => {
     meter.add(0, 0, 1);
     const { upKbps, downKbps, checksPerSec } = meter.rates();
     const color = result === 'taken' ? '\x1b[31m' : '\x1b[32m';
+    const bw = `${upKbps.toFixed(1).padStart(6)}kb/${downKbps.toFixed(1).padStart(7)}kb`;
     console.log(
-        `user: ${username} | status: ${color}${result}\x1b[0m | ` +
-        `bw: ${upKbps.toFixed(1)}kb/${downKbps.toFixed(1)}kb | speed: ${checksPerSec.toFixed(1)}/s`
+        `user: ${username.padEnd(MAX_LENGTH)} | status: ${color}${result.padEnd(STATUS_WIDTH)}\x1b[0m | ` +
+        `bw: ${bw} | speed: ${checksPerSec.toFixed(1).padStart(5)}/s | ${progress()}`
     );
     fs.appendFileSync(result === 'taken' ? TakenFile : NotTakenFile, `${username}\n`);
 };
@@ -271,18 +293,47 @@ const run = async () => {
     const probe = createProber(config, meter);
     const stats = { taken: 0, available: 0, errors: 0 };
 
+    // Progress counts names already known from earlier runs (that fit this config) plus names finished this run.
+    const total = spaceSize(config);
+    const skippedInSpace = new Set(known.filter((name) => inSpace(name, config))).size;
+    const progress = () =>
+        `${formatCount(skippedInSpace + stats.taken + stats.available + stats.errors)}/${formatCount(total)}`;
+
     const summary = () =>
         console.log(`Done. taken=${stats.taken} available=${stats.available} errors=${stats.errors}`);
 
+    // Names that failed (network error, repeated rate limit) go back in line instead of being lost.
+    const retryQueue = [];
+    const failures = new Map();
+    const nextUsername = () => retryQueue.shift() ?? nextCandidate();
+    let inFlight = 0;
+
     const worker = async () => {
-        for (let username = nextCandidate(); username !== null; username = nextCandidate()) {
+        for (;;) {
+            const username = nextUsername();
+            if (username === null) {
+                if (inFlight === 0) return; // nothing left, and nothing that could requeue
+                await sleep(100);
+                continue;
+            }
+
+            inFlight++;
             try {
                 const result = await probe(username);
                 stats[result]++;
-                record(username, result, meter);
+                record(username, result, meter, progress);
             } catch (err) {
-                stats.errors++;
-                console.error(`Error checking username ${username}: ${err.message}`);
+                const count = (failures.get(username) ?? 0) + 1;
+                failures.set(username, count);
+                if (count < MAX_REQUEUES) {
+                    retryQueue.push(username);
+                    console.log(`Requeued ${username} (attempt ${count + 1} of ${MAX_REQUEUES}): ${err.message}`);
+                } else {
+                    stats.errors++;
+                    console.error(`Gave up on username ${username}: ${err.message}`);
+                }
+            } finally {
+                inFlight--;
             }
         }
     };
