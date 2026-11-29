@@ -122,7 +122,55 @@ const createAgent = ({ concurrency, proxyUrl }) =>
         ? new HttpsProxyAgent(proxyUrl, { keepAlive: true, maxSockets: concurrency })
         : new https.Agent({ keepAlive: true, maxSockets: concurrency });
 
-const createProber = ({ concurrency, rotating, proxyUrl }) => {
+// Rough size of one HEAD request as axios sends it (request line plus default headers).
+const REQUEST_BYTES = Buffer.byteLength(
+    'HEAD /username HTTP/1.1\r\nHost: github.com\r\nAccept: application/json, text/plain, */*\r\n' +
+    'User-Agent: axios/1.21.1\r\nAccept-Encoding: gzip, compress, deflate, br\r\nConnection: keep-alive\r\n\r\n'
+);
+
+// Approximate wire size of a response's status line and headers (TLS overhead not included).
+const approxResponseBytes = (response) => {
+    let bytes = `HTTP/1.1 ${response.status} ${response.statusText || ''}\r\n`.length + 2;
+    for (const [name, value] of Object.entries(response.headers || {})) {
+        bytes += `${name}: ${value}\r\n`.length;
+    }
+    return bytes;
+};
+
+// Rolling totals over the last few seconds: bytes sent/received and completed checks.
+const createMeter = (windowMs = 5_000) => {
+    const startedAt = Date.now();
+    const events = [];
+    const prune = (now) => {
+        while (events.length && now - events[0].t > windowMs) events.shift();
+    };
+    return {
+        add(up, down, checks = 0) {
+            const now = Date.now();
+            events.push({ t: now, up, down, checks });
+            prune(now);
+        },
+        rates() {
+            const now = Date.now();
+            prune(now);
+            // Divide by the time actually covered, so the first seconds aren't underreported.
+            const span = Math.max(1, Math.min(windowMs, now - startedAt) / 1000);
+            let up = 0, down = 0, checks = 0;
+            for (const e of events) {
+                up += e.up;
+                down += e.down;
+                checks += e.checks;
+            }
+            return {
+                upKbps: (up * 8) / 1000 / span,
+                downKbps: (down * 8) / 1000 / span,
+                checksPerSec: checks / span,
+            };
+        },
+    };
+};
+
+const createProber = ({ concurrency, rotating, proxyUrl }, meter) => {
     let agent = createAgent({ concurrency, proxyUrl });
     const makeClient = (httpsAgent) =>
         axios.create({
@@ -159,15 +207,17 @@ const createProber = ({ concurrency, rotating, proxyUrl }) => {
             await waitForPause();
 
             const usedAgent = agent;
-            let status;
+            let response;
             try {
                 // HEAD skips the page body, and github.com (not www.github.com) avoids an extra 301 hop.
-                ({ status } = await http.head(`/${username}`));
+                response = await http.head(`/${username}`);
             } catch (err) {
                 if (attempt === MAX_ATTEMPTS) throw err;
                 await sleep(1000 * attempt);
                 continue;
             }
+            meter.add(REQUEST_BYTES, approxResponseBytes(response));
+            const { status } = response;
 
             if (status === 404) return 'available';
             if (status === 200 || status === 410 || (status >= 300 && status < 400)) return 'taken';
@@ -191,14 +241,15 @@ const createProber = ({ concurrency, rotating, proxyUrl }) => {
     };
 };
 
-const record = (username, result) => {
-    if (result === 'taken') {
-        console.log(`\x1b[31mUSERNAME TAKEN: ${username}\x1b[0m`);
-        fs.appendFileSync(TakenFile, `${username}\n`);
-    } else {
-        console.log(`\x1b[32mUSERNAME AVAILABLE: ${username}\x1b[0m`);
-        fs.appendFileSync(NotTakenFile, `${username}\n`);
-    }
+const record = (username, result, meter) => {
+    meter.add(0, 0, 1);
+    const { upKbps, downKbps, checksPerSec } = meter.rates();
+    const color = result === 'taken' ? '\x1b[31m' : '\x1b[32m';
+    console.log(
+        `user: ${username} | status: ${color}${result}\x1b[0m | ` +
+        `bw: ${upKbps.toFixed(1)}kb/${downKbps.toFixed(1)}kb | speed: ${checksPerSec.toFixed(1)}/s`
+    );
+    fs.appendFileSync(result === 'taken' ? TakenFile : NotTakenFile, `${username}\n`);
 };
 
 const run = async () => {
@@ -216,7 +267,8 @@ const run = async () => {
     );
 
     const nextCandidate = createCandidateGenerator(config, known);
-    const probe = createProber(config);
+    const meter = createMeter();
+    const probe = createProber(config, meter);
     const stats = { taken: 0, available: 0, errors: 0 };
 
     const summary = () =>
@@ -227,7 +279,7 @@ const run = async () => {
             try {
                 const result = await probe(username);
                 stats[result]++;
-                record(username, result);
+                record(username, result, meter);
             } catch (err) {
                 stats.errors++;
                 console.error(`Error checking username ${username}: ${err.message}`);
