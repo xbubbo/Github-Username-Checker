@@ -34,7 +34,7 @@ let TOKEN = process.env.Token;
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 const hasBackupCredentials = Boolean(process.env.COOKIE2 && process.env.Token2);
-const BLOCK_WAIT_SECONDS = Number.parseInt(process.env.BLOCK_WAIT_SECONDS, 10) || 300;
+const BLOCK_WAIT_SECONDS = Number.parseInt(process.env.BLOCK_WAIT_SECONDS, 10) || 60;
 
 // Returns false when there is no backup account to switch to.
 const switchCredentials = () => {
